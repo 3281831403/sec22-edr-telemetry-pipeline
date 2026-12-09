@@ -1,0 +1,8 @@
+[project]
+name = "sec22-edr-telemetry-pipeline"
+version = "0.1.0"
+description = "Endpoint telemetry pipeline trading isolation quality against query cost, snapshot size, ingest cost, cache/index agreement, refusal handling and repeatability"
+requires-python = ">=3.9"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
