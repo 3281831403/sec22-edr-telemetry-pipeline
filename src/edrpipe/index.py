@@ -3,47 +3,51 @@
 Contract
 --------
 ``FAMILIES``
-    Ordered tuple of the five attribute families: ``(host, os, signature, action,
-    "band")``.
+    Ordered tuple of the five attribute families: ``(host, os, signature,
+    action, "band")``.
 
 ``band_of(risk) -> str`` and ``key_of(family, record) -> str``
     Map a canonical observation to the value used for one family.
 
 ``Index.add(record, meter=None) -> None``
-    Fold one canonical record into the counters.
+    Fold one canonical record into the counters, one ``index_ops`` unit per
+    family, so five units for a row.
 
 ``Index.examine(family, value, meter=None) -> {"n": int, "f": int}``
     Sighting and positive counts for one key, ``{"n": 0, "f": 0}`` when the key
     was never seen.
 
 ``Index.prior() -> float``
-    The positive rate the model starts from.
+    The smoothed positive rate learned from the folded labels.
 
 ``Index.entries() -> int`` and ``Index.keys() -> [(family, value), ...]``
-    Current footprint of the counters.
+    Current footprint of the counters, in sorted, order-independent form.
+
+``Index.cell_records() -> [(family, value, n, f), ...]``
+    Every counter cell, sorted for deterministic serialisation.
 
 ``Index.dump() -> bytes`` / ``Index.load(data) -> Index``
-    Encoding of the counters together with the rows they came from.
+    Standalone order-independent encoding of the counters.
 
-The counters are written with one space of indentation so the payload stays
-easy to read while the field names are still moving, and the rows are kept next
-to the counters so a read never has to go back to the source batch.  Two
-families are enough to rank a cohort; the rest are folded in once the shape is
-settled.  Each added row is charged eight units for the copy plus one unit per
-folded family, and the fold is repeated three times to keep the counters warm.
+Only counters are retained: the accepted rows are fully summarised by their
+five family cells, so no raw rows have to ride along in a snapshot.  Every cell
+is sorted on the way out, which makes two folds of the same batch byte-equal no
+matter what order the rows arrived in.
 """
 
 from __future__ import annotations
 
-import json
+import struct
 
-from .ingest import bump, normalize_record
+from . import codec
+from .ingest import bump
 
 FAMILIES = ('host', 'os', 'signature', 'action', 'band')
 FIELD = {"host": "host", "os": "os", "signature": "signature", "action": "action"}
-BUILD_FAMILIES = ("host", "os")
 CONF_BANDS = (40, 70, 90)
 HEADER = b"EDX1"
+CELL_MAGIC = b"EDX2"
+PRIOR_ALPHA = 2.0
 
 
 def band_of(value):
@@ -62,32 +66,28 @@ def key_of(family, record):
 
 
 class Index:
-    """Counters keyed by ``(family, value)`` plus the rows they came from."""
+    """Counters keyed by ``(family, value)``; ``n`` sightings, ``f`` positives."""
 
     def __init__(self):
         self._stats = {}
-        self.records = []
+        self._total = 0
+        self._positives = 0
 
     def add(self, record, meter=None):
-        self.records.append(record)
-        bump(meter, "index_ops", 8)
-        try:
-            row = normalize_record(record)
-        except Exception:
-            row = record
-        label = row.get("compromised")
+        label = record.get("compromised")
         if not isinstance(label, int) or isinstance(label, bool):
             label = 0
-        for _round in range(3):
-            for family in BUILD_FAMILIES:
-                bump(meter, "index_ops")
-                value = str(row.get(FIELD[family], "")).strip()
-                cell = self._stats.get((family, value))
-                if cell is None:
-                    cell = [0, 0]
-                    self._stats[(family, value)] = cell
-                cell[0] += 1
-                cell[1] += label
+        self._total += 1
+        self._positives += label
+        for family in FAMILIES:
+            bump(meter, "index_ops")
+            value = key_of(family, record)
+            cell = self._stats.get((family, value))
+            if cell is None:
+                cell = [0, 0]
+                self._stats[(family, value)] = cell
+            cell[0] += 1
+            cell[1] += label
 
     def examine(self, family, value, meter=None):
         cell = self._stats.get((family, value))
@@ -96,28 +96,42 @@ class Index:
         return {"n": int(cell[0]), "f": int(cell[1])}
 
     def prior(self):
-        return 0.15
+        return (self._positives + PRIOR_ALPHA) / (self._total + 2 * PRIOR_ALPHA)
 
     def entries(self):
         return len(self._stats)
 
     def keys(self):
-        return list(self._stats)
+        return sorted(self._stats)
+
+    def totals(self):
+        return self._total, self._positives
+
+    def cell_records(self):
+        return [(family, value, int(cell[0]), int(cell[1]))
+                for (family, value), cell in sorted(self._stats.items())]
+
+    def load_records(self, records, total, positives):
+        """Populate the counters from decoded snapshot records."""
+        self._stats = {(family, value): [int(n), int(f)]
+                       for family, value, n, f in records}
+        self._total = int(total)
+        self._positives = int(positives)
 
     def dump(self, meter=None):
-        cells = [[family, value, cell[0], cell[1]]
-                 for (family, value), cell in sorted(self._stats.items())]
-        payload = {"records": self.records, "cells": cells}
-        return HEADER + json.dumps(payload, ensure_ascii=False,
-                                   separators=(",", ":")).encode("utf-8")
+        return (HEADER + struct.pack(">II", self._total, self._positives)
+                + codec.encode_block(CELL_MAGIC, self.cell_records()))
 
     @classmethod
     def load(cls, data):
         if not data.startswith(HEADER):
             raise ValueError("bad index header")
-        payload = json.loads(data[len(HEADER):].decode("utf-8"))
+        offset = len(HEADER)
+        total, positives = struct.unpack(">II", data[offset:offset + 8])
+        offset += 8
+        magic, records = codec.decode_block(data[offset:])
+        if magic != CELL_MAGIC:
+            raise ValueError("bad index cell block")
         instance = cls()
-        instance.records = list(payload.get("records", []))
-        for family, value, n, f in payload.get("cells", []):
-            instance._stats[(family, value)] = [int(n), int(f)]
+        instance.load_records(records, total, positives)
         return instance

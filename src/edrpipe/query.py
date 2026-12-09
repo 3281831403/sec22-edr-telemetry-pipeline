@@ -7,48 +7,66 @@ Contract
 
 ``decide(index, cache, records, meter=None) -> [{"eid", "flag", "score",
 "keys"}, ...]``
-    One entry per input record; a record is flagged once its score reaches the
-    fixed threshold.
+    One entry per valid input record; a record is flagged once its log-odds
+    score reaches :data:`HIT_THRESHOLD`.  Rows that cannot be normalised are
+    skipped, bumping ``queries_rejected`` without disturbing the rest.
 
-The cohort of rows the index already holds is the most direct evidence there
-is, so a record is scored by walking that cohort once and counting the rows it
-shares an attribute with.  Nothing has to be kept per key, which keeps the read
-path simple.
+The scorer is a Naive Bayes model over the five attribute families.  Each
+family's positive rate comes from the index through the read-through cache
+(four cached lookups); the ``band`` rate is read directly from the index.  With
+smoothed Bernoulli odds relative to the learned prior, one record costs four
+``query_ops`` units regardless of corpus size, so the answer path stays flat as
+the cohort grows.
 """
 
 from __future__ import annotations
 
-from .ingest import bump
+import math
 
-FLAG_BUDGET = 0.24
-HIT_THRESHOLD = 6
+from .ingest import Rejected, bump, normalize_record
+from .index import FAMILIES, key_of
+
+CACHED_FAMILIES = ("host", "os", "signature", "action")
+HIT_THRESHOLD = -0.15
+ALPHA = 2.0
+_EPS = 1e-9
 
 
-def _cohort(index):
-    return getattr(index, "records", [])
+def _log_odds(p):
+    p = min(max(p, _EPS), 1.0 - _EPS)
+    return math.log(p / (1.0 - p))
 
 
 def score_record(index, cache, record, meter=None):
-    """Count the positive rows sharing an attribute with this record."""
-    rows = _cohort(index)
-    bump(meter, "query_ops", len(rows))
-    primary = record.get("host")
-    first = record.get("os")
-    matches = 0
-    positives = 0
-    for other in rows:
-        if other.get("host") == primary or other.get("os") == first:
-            matches += 1
-            if other.get("compromised") in (1, True):
-                positives += 1
-    return float(positives), []
+    """Naive Bayes log-odds for one record using the five family counters."""
+    keys = [[family, key_of(family, record)] for family in FAMILIES]
+    prior = index.prior()
+    score = _log_odds(prior)
+    base = _log_odds(prior)
+    for family in CACHED_FAMILIES:
+        value = key_of(family, record)
+        stat = cache.lookup(family, value, meter)
+        if stat is None or stat["n"] == 0:
+            continue
+        rate = (stat["f"] + ALPHA) / (stat["n"] + 2 * ALPHA)
+        score += _log_odds(rate) - base
+    band_stat = index.examine("band", key_of("band", record))
+    if band_stat["n"]:
+        rate = (band_stat["f"] + ALPHA) / (band_stat["n"] + 2 * ALPHA)
+        score += _log_odds(rate) - base
+    return float(score), keys
 
 
 def decide(index, cache, records, meter=None):
-    """Flag every record whose cohort looks positive enough."""
+    """Flag every record whose posterior log-odds clear the threshold."""
     hits = []
-    for record in records:
-        score, _keys = score_record(index, cache, record, meter)
+    for raw in records:
+        try:
+            record = normalize_record(raw)
+        except Rejected:
+            bump(meter, "queries_rejected")
+            continue
+        score, keys = score_record(index, cache, record, meter)
         hits.append({"eid": record.get("eid"), "flag": score >= HIT_THRESHOLD,
-                     "score": score, "keys": []})
+                     "score": score, "keys": keys})
     return hits
